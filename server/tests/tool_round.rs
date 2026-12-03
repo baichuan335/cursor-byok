@@ -858,6 +858,7 @@ async fn new_task_result_exposes_the_subagent_name_and_id_to_the_model() {
                 pb::SubagentResult {
                     result: Some(pb::subagent_result::Result::Success(pb::SubagentSuccess {
                         agent_id: "child-id".into(),
+                        background_reason: pb::SubagentBackgroundReason::AgentRequest as i32,
                         ..Default::default()
                     })),
                 },
@@ -901,6 +902,7 @@ async fn new_task_result_exposes_the_subagent_name_and_id_to_the_model() {
 async fn task_background_status_matches_the_ui_for_create_resume_and_client_backgrounding() {
     for (resume, requested_background, background_reason) in [
         (None, false, pb::SubagentBackgroundReason::Unspecified),
+        (None, true, pb::SubagentBackgroundReason::AgentRequest),
         (None, true, pb::SubagentBackgroundReason::Unspecified),
         (None, false, pb::SubagentBackgroundReason::UserRequest),
         (
@@ -958,8 +960,7 @@ async fn task_background_status_matches_the_ui_for_create_resume_and_client_back
         else {
             panic!("expected typed Task success")
         };
-        let background =
-            requested_background || background_reason != pb::SubagentBackgroundReason::Unspecified;
+        let background = background_reason != pb::SubagentBackgroundReason::Unspecified;
         assert_eq!(success.is_background, background);
         assert_eq!(
             completion
@@ -982,6 +983,96 @@ async fn task_background_status_matches_the_ui_for_create_resume_and_client_back
             assert_eq!(completion.result().content, "Client-supplied message");
         }
     }
+}
+
+#[tokio::test]
+async fn completed_task_result_is_not_backgrounded_by_the_original_request() {
+    let pending = CursorToolRuntime::default();
+    let mut task = call("finished-background-task", "Task");
+    task.arguments = json!({
+        "description": "Inspect", "prompt": "Inspect", "run_in_background": true
+    });
+    let id = pending.reserve_exec(&task, &exec_context()).await.unwrap();
+    let event = codec::client_event(
+        &pb::ExecClientMessage {
+            id,
+            message: Some(pb::exec_client_message::Message::SubagentResult(
+                pb::SubagentResult {
+                    result: Some(pb::subagent_result::Result::Success(pb::SubagentSuccess {
+                        agent_id: "completed-child".into(),
+                        final_message: Some("Inspection is complete; use this result.".into()),
+                        background_reason: pb::SubagentBackgroundReason::Unspecified as i32,
+                        ..Default::default()
+                    })),
+                },
+            )),
+            ..Default::default()
+        },
+        &pending,
+    )
+    .await
+    .unwrap();
+    let codec::ClientExecEvent::Completed(completion) = event else {
+        panic!("expected Task completion")
+    };
+    assert!(completion
+        .result()
+        .content
+        .contains("Inspection is complete; use this result."));
+    assert!(!completion
+        .result()
+        .content
+        .contains("running in background"));
+    let Some(pb::tool_call::Tool::TaskToolCall(tool)) = &completion.tool_call().tool else {
+        panic!("expected TaskToolCall")
+    };
+    let Some(pb::task_result::Result::Success(success)) = tool
+        .result
+        .as_ref()
+        .and_then(|result| result.result.as_ref())
+    else {
+        panic!("expected success")
+    };
+    assert!(
+        !success.is_background,
+        "the actual result, not the launch preference, determines completion"
+    );
+}
+
+#[tokio::test]
+async fn subagent_execution_context_rejects_nested_task_dispatch() {
+    let mut context = exec_context();
+    context.allow_subagents = false;
+    let dispatcher = ToolDispatcher::new(CursorToolRuntime::default());
+    let mut task = call("nested-task", "Task");
+    task.arguments = json!({"description": "Inspect", "prompt": "Inspect"});
+    let dispatched = dispatcher
+        .start_batch(
+            &[task],
+            ToolBatchState {
+                completed: &HashSet::new(),
+                started: &HashSet::new(),
+                response_text: "",
+                response_thinking: "",
+            },
+            &[],
+            &std::collections::BTreeMap::new(),
+            &context,
+        )
+        .await
+        .unwrap();
+    assert_eq!(dispatched.len(), 1);
+    assert!(dispatched[0]
+        .completion
+        .as_ref()
+        .is_some_and(|c| c.result().is_error));
+    assert!(
+        dispatched[0].messages.iter().all(|m| !matches!(
+            m.message,
+            Some(pb::agent_server_message::Message::ExecServerMessage(_))
+        )),
+        "a nested Task must never be sent to Cursor"
+    );
 }
 
 #[tokio::test]
@@ -1259,6 +1350,134 @@ async fn one_run_can_auto_compact_again_after_more_tool_output() {
     assert!(!requests[2].prompt.tools.is_empty());
     assert!(requests[3].prompt.tools.is_empty());
     assert!(!requests[4].prompt.tools.is_empty());
+}
+
+#[tokio::test]
+async fn task_final_results_reach_the_parent_model_and_it_continues() {
+    for failed in [false, true] {
+        let (_directory, store) = fixtures::temp_store().await;
+        let provider = fake_provider::FakeProvider::default();
+        provider.push(vec![
+            ModelEvent::Start {
+                model_call_id: "parent-task".into(),
+            },
+            ModelEvent::ToolCallStart {
+                index: 0,
+                call_id: "task-final".into(),
+                name: "Task".into(),
+            },
+            ModelEvent::ToolCallArgumentsDelta {
+                index: 0,
+                delta: json!({
+                    "description": "Inspect assigned area", "prompt": "Inspect the assigned area",
+                    "run_in_background": true
+                })
+                .to_string(),
+            },
+            ModelEvent::ToolCallEnd { index: 0 },
+            ModelEvent::Done(FinishReason::ToolUse),
+        ]);
+        provider.push(text_events("Parent integrated the child result."));
+        let registry = TransportRegistry::new(
+            store,
+            Arc::new(provider.clone()),
+            PromptCompiler::new(PromptAssets::embedded().unwrap()),
+        );
+        let handle = registry.get_or_create("task-final-wire").await.unwrap();
+        let mut output = handle.subscribe();
+        handle
+            .command(TransportCommand::Append {
+                seqno: 0,
+                message: Box::new(client_run()),
+            })
+            .await
+            .unwrap();
+        let mut seqno = 1;
+        let mut task_execs = 0;
+        loop {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(8), output.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let (flags, payload) = connect::decode_frames(&frame).unwrap().pop().unwrap();
+            if flags & connect::END_STREAM_FLAG != 0 {
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&payload).unwrap(),
+                    json!({})
+                );
+                break;
+            }
+            let server = pb::AgentServerMessage::decode(payload).unwrap();
+            let message = match server.message {
+                Some(pb::agent_server_message::Message::KvServerMessage(kv)) => kv_ack(kv.id),
+                Some(pb::agent_server_message::Message::ExecServerMessage(exec)) => {
+                    assert!(matches!(
+                        exec.message,
+                        Some(pb::exec_server_message::Message::SubagentArgs(_))
+                    ));
+                    task_execs += 1;
+                    let result = if failed {
+                        pb::subagent_result::Result::Error(pb::SubagentError {
+                            agent_id: Some("child-final".into()),
+                            error: "Assigned inspection failed.".into(),
+                        })
+                    } else {
+                        pb::subagent_result::Result::Success(pb::SubagentSuccess {
+                            agent_id: "child-final".into(),
+                            final_message: Some("Assigned inspection completed.".into()),
+                            ..Default::default()
+                        })
+                    };
+                    pb::AgentClientMessage {
+                        message: Some(pb::agent_client_message::Message::ExecClientMessage(
+                            pb::ExecClientMessage {
+                                id: exec.id,
+                                message: Some(pb::exec_client_message::Message::SubagentResult(
+                                    pb::SubagentResult {
+                                        result: Some(result),
+                                    },
+                                )),
+                                ..Default::default()
+                            },
+                        )),
+                    }
+                }
+                _ => continue,
+            };
+            handle
+                .command(TransportCommand::Append {
+                    seqno,
+                    message: Box::new(message),
+                })
+                .await
+                .unwrap();
+            seqno += 1;
+        }
+        assert_eq!(task_execs, 1);
+        let requests = provider.requests();
+        assert_eq!(
+            requests.len(),
+            2,
+            "the parent must continue after the child result"
+        );
+        let result = requests[1]
+            .history
+            .iter()
+            .find_map(|message| match &message.content {
+                ProjectedContent::ToolResult(result) if result.call_id == "task-final" => {
+                    Some(result)
+                }
+                _ => None,
+            })
+            .expect("child result in parent history");
+        assert_eq!(result.is_error, failed);
+        assert!(result.content.contains(if failed {
+            "Assigned inspection failed."
+        } else {
+            "Assigned inspection completed."
+        }));
+        assert!(!result.content.contains("running in background"));
+    }
 }
 
 #[tokio::test]

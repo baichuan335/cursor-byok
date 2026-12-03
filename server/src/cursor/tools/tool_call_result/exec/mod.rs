@@ -15,13 +15,9 @@ use crate::cursor::tools::{
 };
 
 /// Keep model-facing Task acknowledgements aligned with Cursor's background state.
-fn task_is_background(success: &pb::SubagentSuccess, call: &crate::model::ToolCall) -> bool {
+fn task_is_background(success: &pb::SubagentSuccess) -> bool {
+    // Cursor reports the actual handoff, which can differ from the requested mode.
     success.background_reason != pb::SubagentBackgroundReason::Unspecified as i32
-        || call
-            .arguments
-            .get("run_in_background")
-            .and_then(serde_json::Value::as_bool)
-            == Some(true)
 }
 
 pub(crate) fn from_exec(
@@ -81,7 +77,7 @@ pub(crate) fn from_exec(
             tool.result = Some(result.clone());
         }
         (Some(Tool::TaskToolCall(tool)), Message::SubagentResult(result)) => {
-            tool.result = Some(render::task(result, call, pending.started_at_ms)?);
+            tool.result = Some(render::task(result, pending.started_at_ms)?);
         }
         (Some(Tool::EditToolCall(tool)), Message::WriteResult(result)) => {
             tool.result = Some(match (&pending.stage, result.result.as_ref()) {

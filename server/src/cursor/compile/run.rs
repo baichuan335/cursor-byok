@@ -52,6 +52,7 @@ pub(crate) struct PrepareDependencies<'a> {
     pub blob_sync: &'a BlobSynchronizer,
     pub context_sync: &'a RequestContextSynchronizer,
     pub local_rules_dir: Option<&'a std::path::Path>,
+    pub is_subagent: bool,
 }
 
 pub(crate) async fn prepare(
@@ -66,7 +67,9 @@ pub(crate) async fn prepare(
         blob_sync,
         context_sync,
         local_rules_dir,
+        is_subagent,
     } = dependencies;
+    let is_subagent = is_subagent || request.subagent_type_name.is_some();
     checkpoint
         .import_prefetched(&request.pre_fetched_blobs)
         .await?;
@@ -134,7 +137,14 @@ pub(crate) async fn prepare(
         compacting,
         background_completion,
     } = action(request)?;
-    let checkpoint_mode = if request.subagent_type_name.is_some() {
+    if let Some(pb::conversation_action::Action::BackgroundTaskCompletionAction(action)) = request
+        .action
+        .as_ref()
+        .and_then(|action| action.action.as_ref())
+    {
+        checkpoint.subagent_runs.complete(action);
+    }
+    let checkpoint_mode = if is_subagent {
         Mode::Subagent
     } else {
         mode_from_proto(mode_number)?
@@ -145,7 +155,15 @@ pub(crate) async fn prepare(
     }
     let dynamic = context::dynamic_mcp(request, &request_context)?;
     let subagent_model_overrides = model::overrides(request)?;
-    let checkpoint_prompt = compiler.prompt_spec(
+    let mut exec = exec_context(
+        request,
+        &request_context,
+        &conversation_id,
+        &model.model_id,
+        &subagent_model_overrides,
+    );
+    exec.allow_subagents = !is_subagent;
+    let mut checkpoint_prompt = compiler.prompt_spec(
         checkpoint_mode,
         &model,
         &dynamic
@@ -154,7 +172,7 @@ pub(crate) async fn prepare(
             .collect::<Vec<_>>(),
         request.suppress_subagent_progress_update_tool == Some(true),
     )?;
-    // Per-type model policies are enforced when Task is dispatched, not globally.
+    constrain_subagent_tools(&mut checkpoint_prompt, &exec);
     let prompt = if compacting {
         compiler.prompt_spec(Mode::Compaction, &model, &[], false)?
     } else {
@@ -313,13 +331,6 @@ pub(crate) async fn prepare(
         };
         RunAction::Resume { pending_tool_round }
     };
-    let exec = exec_context(
-        request,
-        &request_context,
-        &conversation_id,
-        &model.model_id,
-        &subagent_model_overrides,
-    );
     Ok((
         PreparedRun {
             run_id,
@@ -567,6 +578,31 @@ pub(super) fn mode_from_proto(mode: i32) -> Result<Mode> {
     }
 }
 
+/// Advertise only executable Task types, without disabling unrelated types.
+fn constrain_subagent_tools(prompt: &mut PromptSpec, exec: &ExecContext) {
+    prompt.tools.retain_mut(|tool| {
+        if tool.name != "Task" {
+            return true;
+        }
+        if !exec.allow_subagents {
+            return false;
+        }
+        let Some(types) = tool.parameters["properties"]["subagent_type"]["enum"].as_array_mut()
+        else {
+            return true;
+        };
+        types.retain(|kind| {
+            !kind.as_str().is_some_and(|name| {
+                matches!(
+                    exec.subagent_models.get(name),
+                    Some(SubagentModel::Disabled)
+                )
+            })
+        });
+        !types.is_empty()
+    });
+}
+
 fn exec_context(
     request: &pb::AgentRunRequest,
     request_context: &pb::RequestContext,
@@ -664,6 +700,75 @@ mod tests {
                 },
             )),
         }
+    }
+
+    fn task_prompt() -> PromptSpec {
+        PromptCompiler::new(crate::cursor::prompting::PromptAssets::embedded().unwrap())
+            .prompt_spec(
+                Mode::Agent,
+                &crate::model::ModelSpec::new("model"),
+                &[],
+                false,
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn advertised_task_types_follow_per_type_settings_without_disabling_other_types() {
+        let context = task_context(vec![pb::SubagentModelOverride {
+            subagent_type: "explore".into(),
+            selection: Some(pb::subagent_model_override::Selection::Disabled(true)),
+        }]);
+        let mut prompt = task_prompt();
+        let original = prompt.clone();
+        constrain_subagent_tools(&mut prompt, &context);
+        let task = prompt
+            .tools
+            .iter()
+            .find(|tool| tool.name == "Task")
+            .unwrap();
+        let types = task.parameters["properties"]["subagent_type"]["enum"]
+            .as_array()
+            .unwrap();
+        assert!(!types.contains(&json!("explore")));
+        assert!(types.contains(&json!("generalPurpose")));
+        assert_eq!(prompt.tools.len(), original.tools.len());
+        assert_eq!(
+            task.description,
+            original
+                .tools
+                .iter()
+                .find(|tool| tool.name == "Task")
+                .unwrap()
+                .description
+        );
+        assert_eq!(prompt.instructions, original.instructions);
+    }
+
+    #[test]
+    fn task_is_hidden_when_no_advertised_type_can_execute() {
+        let mut prompt = task_prompt();
+        let types = prompt
+            .tools
+            .iter()
+            .find(|tool| tool.name == "Task")
+            .unwrap()
+            .parameters["properties"]["subagent_type"]["enum"]
+            .as_array()
+            .unwrap()
+            .clone();
+        let mut context = task_context(Vec::new());
+        context.subagent_models = types
+            .iter()
+            .map(|kind| (kind.as_str().unwrap().into(), SubagentModel::Disabled))
+            .collect();
+        constrain_subagent_tools(&mut prompt, &context);
+        assert!(prompt.tools.iter().all(|tool| tool.name != "Task"));
+        let mut prompt = task_prompt();
+        context.allow_subagents = false;
+        context.subagent_models.clear();
+        constrain_subagent_tools(&mut prompt, &context);
+        assert!(prompt.tools.iter().all(|tool| tool.name != "Task"));
     }
 
     #[test]

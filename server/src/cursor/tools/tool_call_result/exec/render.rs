@@ -182,15 +182,11 @@ fn mcp_error(message: &str) -> pb::mcp_tool_result::Result {
     })
 }
 
-pub(super) fn task(
-    result: &pb::SubagentResult,
-    call: &crate::model::ToolCall,
-    started_at_ms: u64,
-) -> Result<pb::TaskResult> {
+pub(super) fn task(result: &pb::SubagentResult, started_at_ms: u64) -> Result<pb::TaskResult> {
     use pb::{subagent_result::Result as Input, task_result::Result as Output};
     let result = match result.result.as_ref() {
         Some(Input::Success(value)) => {
-            let is_background = super::task_is_background(value, call);
+            let is_background = super::task_is_background(value);
             Output::Success(pb::TaskSuccess {
                 agent_id: Some(value.agent_id.clone()),
                 is_background,

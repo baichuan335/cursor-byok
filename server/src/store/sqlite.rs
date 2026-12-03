@@ -3,7 +3,7 @@ use std::{str::FromStr, time::Duration};
 
 use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
-    SqlitePool,
+    Connection, SqlitePool,
 };
 
 use crate::Result;
@@ -27,6 +27,23 @@ impl Store {
         let database_path = options.get_filename().to_owned();
         let pool = SqlitePoolOptions::new()
             .max_connections(8)
+            .after_release(|connection, _| {
+                Box::pin(async move {
+                    // Flush queued rollbacks before checking depth. A cancelled
+                    // custom BEGIN can finish before SQLx creates its Transaction
+                    // guard, leaving no guard to roll it back on drop.
+                    connection.ping().await?;
+                    if connection.is_in_transaction() {
+                        tracing::warn!(
+                            "discarding SQLite connection with an unfinished transaction"
+                        );
+                        // Closing rolls back unfinished writes. Never let a later
+                        // borrower execute inside the cancelled caller's transaction.
+                        return Ok(false);
+                    }
+                    Ok(true)
+                })
+            })
             .connect_with(options)
             .await?;
         migrations::run(&pool, &database_path).await?;

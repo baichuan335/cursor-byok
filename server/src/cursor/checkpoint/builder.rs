@@ -33,6 +33,7 @@ pub struct CheckpointBuilder {
     pub(super) roots: Option<RootFrontier>,
     pub(super) turn: Option<TurnFrontier>,
     pub(super) turns_initialized: bool,
+    pub(crate) subagent_runs: super::SubagentRunStates,
 }
 
 impl CheckpointBuilder {
@@ -57,7 +58,13 @@ impl CheckpointBuilder {
             roots: None,
             turn: None,
             turns_initialized: false,
+            subagent_runs: super::SubagentRunStates::default(),
         }
+    }
+
+    pub(crate) fn set_subagent_runs(&mut self, runs: super::SubagentRunStates) {
+        runs.merge_checkpoint(&mut self.base);
+        self.subagent_runs = runs;
     }
 
     pub fn configure(
@@ -158,6 +165,7 @@ impl CheckpointBuilder {
         presentation: &PendingSteps,
     ) -> Result<pb::ConversationStateStructure> {
         self.record_background_subagents(presentation);
+        self.subagent_runs.merge_checkpoint(&mut self.base);
         let root_ids = self.project_roots(messages).await?;
         let turn_ids = self.project_turns(mode, presentation).await?;
         let (todo_ids, plan_id) = self.build_derived_state(messages).await?;

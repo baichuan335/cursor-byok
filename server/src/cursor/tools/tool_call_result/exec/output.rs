@@ -408,7 +408,7 @@ fn read_mcp(value: &pb::ReadMcpResourceExecResult) -> Result<(String, bool)> {
 fn task(value: &pb::SubagentResult, call: &ToolCall) -> Result<(String, bool)> {
     use pb::subagent_result::Result as R;
     match value.result.as_ref().ok_or_else(|| missing("subagent"))? {
-        R::Success(value) if creates_subagent(call) || super::task_is_background(value, call) => {
+        R::Success(value) if creates_subagent(call) || super::task_is_background(value) => {
             let name = call
                 .arguments
                 .get("description")
@@ -419,7 +419,7 @@ fn task(value: &pb::SubagentResult, call: &ToolCall) -> Result<(String, bool)> {
                 return Err(Error::Protocol("Task result is missing agent_id".into()));
             }
             let mut content = format!("Subagent name: {name}\nSubagent ID: {}", value.agent_id);
-            if super::task_is_background(value, call) {
+            if super::task_is_background(value) {
                 // A spawn/resume acknowledgement is not the child's final result.
                 content.push_str(
                     "\nStatus: running in background\n\n\

@@ -141,6 +141,23 @@ pub(super) fn project(
     })
 }
 
+pub(crate) async fn compile_background_completion(
+    action: &pb::BackgroundTaskCompletionAction,
+    mode: i32,
+    blobs: &crate::cursor::services::blob_sync::BlobSynchronizer,
+) -> Result<crate::model::CanonicalMessage> {
+    let projection = project(action, mode)?;
+    let (message, _) = super::break_messages::compile_background(
+        projection.turn_user.message_id.clone(),
+        &projection.turn_user,
+        &pb::RequestContext::default(),
+        &projection.context,
+        blobs,
+    )
+    .await?;
+    Ok(message)
+}
+
 fn status(completion: &pb::BackgroundTaskCompletion) -> Result<pb::BackgroundTaskStatus> {
     let status = pb::BackgroundTaskStatus::try_from(completion.status).map_err(|_| {
         Error::Protocol(format!(

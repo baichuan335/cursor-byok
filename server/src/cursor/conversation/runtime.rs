@@ -1,5 +1,5 @@
 //! Owns the current Run and coordinates the Conversation lifecycle.
-use std::sync::Arc;
+use std::{collections::VecDeque, sync::Arc};
 
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -81,8 +81,45 @@ impl ConversationRuntime {
             let mut next_generation = 1_u64;
             let mut pending_finish = None::<(u64, TransportFinish)>;
             let mut draining = false;
-            let mut waiting_for_action = false;
+            let mut continuation_deadline = None;
+            let mut background_completions = VecDeque::new();
             loop {
+                // Finalizing owns a checkpoint barrier. Wait for its output to
+                // finish before starting a continuation instead of cancelling it.
+                if current
+                    .as_ref()
+                    .is_some_and(|generation| generation.finished.is_cancelled())
+                {
+                    if let Some(action) = background_completions.pop_front() {
+                        let mut request = current.as_ref().unwrap().request.clone();
+                        request.action = Some(pb::ConversationAction {
+                            action: Some(
+                                pb::conversation_action::Action::BackgroundTaskCompletionAction(
+                                    action,
+                                ),
+                            ),
+                            ..Default::default()
+                        });
+                        request.conversation_state = None;
+                        request.pre_fetched_blobs.clear();
+                        continuation_deadline = None;
+                        draining = false;
+                        pending_finish = None;
+                        handle.reopen();
+                        start_generation(
+                            &registry,
+                            &handle,
+                            &dependencies,
+                            &blob_sync,
+                            &context_sync,
+                            &tool_runtime_factory,
+                            &mut current,
+                            &mut next_generation,
+                            request,
+                        )
+                        .await;
+                    }
+                }
                 let command = if draining {
                     if !handle.admissions_drained() {
                         tokio::select! {
@@ -106,7 +143,7 @@ impl ConversationRuntime {
                             }
                         }
                     }
-                } else if waiting_for_action {
+                } else if let Some(deadline) = continuation_deadline {
                     tokio::select! {
                         command = receiver.recv() => match command {
                             Some(command) => command,
@@ -116,7 +153,7 @@ impl ConversationRuntime {
                                 break;
                             }
                         },
-                        _ = tokio::time::sleep(CONTINUATION_IDLE_TIMEOUT) => {
+                        _ = tokio::time::sleep_until(deadline) => {
                             let Some(generation) = current.as_ref() else {
                                 super::finish_success(&handle);
                                 break;
@@ -124,7 +161,7 @@ impl ConversationRuntime {
                             handle.begin_close();
                             pending_finish = Some((generation.id, TransportFinish::Success));
                             draining = true;
-                            waiting_for_action = false;
+                            continuation_deadline = None;
                             continue;
                         }
                     }
@@ -145,6 +182,9 @@ impl ConversationRuntime {
                     }
                 };
                 match command {
+                    TransportCommand::BackgroundTaskCompletion(action) => {
+                        queue_background_completion(&current, &mut background_completions, action);
+                    }
                     TransportCommand::Disconnect => {
                         handle.mark_disconnected();
                         if let Some(generation) = current.as_ref() {
@@ -156,7 +196,7 @@ impl ConversationRuntime {
                                 let _ = handle.emit(&codec::abort(id));
                             }
                         }
-                        let turn_completed = waiting_for_action
+                        let turn_completed = continuation_deadline.is_some()
                             || current.as_ref().is_some_and(|generation| {
                                 generation
                                     .run
@@ -178,14 +218,19 @@ impl ConversationRuntime {
                         {
                             continue;
                         }
+                        // RunFinished is sent after output/core have released
+                        // ownership; a queued completion can safely resume now.
+                        current.as_ref().unwrap().finished.cancel();
                         match finish {
                             RunFinish::TurnCompleted => {
                                 pending_finish = None;
                                 draining = false;
-                                waiting_for_action = true;
+                                // Heartbeats and KV acknowledgements must not postpone EOF.
+                                continuation_deadline =
+                                    Some(tokio::time::Instant::now() + CONTINUATION_IDLE_TIMEOUT);
                             }
                             RunFinish::Transport(finish) => {
-                                waiting_for_action = false;
+                                continuation_deadline = None;
                                 handle.begin_close();
                                 pending_finish = Some((generation, finish));
                                 draining = true;
@@ -228,7 +273,7 @@ impl ConversationRuntime {
                                     Some(pb::agent_client_message::Message::RunRequest(
                                         request,
                                     )) => {
-                                        waiting_for_action = false;
+                                        continuation_deadline = None;
                                         if draining {
                                             handle.reopen();
                                             draining = false;
@@ -425,19 +470,23 @@ impl ConversationRuntime {
                                         ),
                                     ) => match conversation_action.action.clone() {
                                         Some(
-                                            pb::conversation_action::Action::UserMessageAction(
-                                                action,
-                                            ),
+                                            pb::conversation_action::Action::BackgroundTaskCompletionAction(action),
                                         ) => {
+                                            queue_background_completion(
+                                                &current, &mut background_completions, action,
+                                            );
+                                        }
+                                        Some(
+                                            pb::conversation_action::Action::UserMessageAction(action),
+                                        ) => {
+                                            let action = compile::RuntimeAction::UserMessage(action);
                                             let delivered_to_active_run =
                                                 current.as_ref().is_some_and(|generation| {
                                                     generation.run.lock().as_ref().is_some_and(
                                                         |run| run.phase() == RunPhase::Running,
                                                     ) && generation
                                                         .runtime_actions
-                                                        .send(compile::RuntimeAction::UserMessage(
-                                                            action.clone(),
-                                                        ))
+                                                        .send(action)
                                                         .is_ok()
                                                 });
                                             if delivered_to_active_run {
@@ -450,7 +499,7 @@ impl ConversationRuntime {
                                             request.action = Some(conversation_action);
                                             request.conversation_state = None;
                                             request.pre_fetched_blobs.clear();
-                                            waiting_for_action = false;
+                                            continuation_deadline = None;
                                             start_generation(
                                                 &registry,
                                                 &handle,
@@ -537,6 +586,31 @@ impl ConversationRuntime {
             }
         });
     }
+}
+
+fn queue_background_completion(
+    current: &Option<RunGeneration>,
+    pending: &mut VecDeque<pb::BackgroundTaskCompletionAction>,
+    action: pb::BackgroundTaskCompletionAction,
+) {
+    let Some(generation) = current.as_ref() else {
+        return;
+    };
+    if generation
+        .run
+        .lock()
+        .as_ref()
+        .is_some_and(|run| run.phase() == RunPhase::Running)
+        && generation
+            .runtime_actions
+            .send(compile::RuntimeAction::BackgroundTaskCompletion(
+                action.clone(),
+            ))
+            .is_ok()
+    {
+        return;
+    }
+    pending.push_back(action);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -657,9 +731,18 @@ fn spawn_run_request(
         let mut checkpoint = CheckpointBuilder::new(
             dependencies.store.clone(),
             blob_sync.clone(),
-            handle.parent().map(|parent| parent.tool_call_id.clone()),
+            handle
+                .parent()
+                .and_then(|parent| parent.tool_call_id.clone()),
             request.conversation_state.clone(),
         );
+        let conversation_id = crate::model::ConversationId::new(
+            request
+                .conversation_id
+                .clone()
+                .unwrap_or_else(|| handle.request_id().into()),
+        );
+        checkpoint.set_subagent_runs(registry.subagent_runs(&conversation_id).await);
         let prepared = tokio::select! {
             biased;
             _ = generation.superseded.cancelled() => return,
@@ -673,6 +756,7 @@ fn spawn_run_request(
                     blob_sync: &blob_sync,
                     context_sync: &context_sync,
                     local_rules_dir: dependencies.local_rules_dir.as_deref(),
+                    is_subagent: handle.parent().is_some(),
                 },
             ) => prepared,
         };
@@ -705,11 +789,39 @@ fn spawn_run_request(
             context.turn_user.clone(),
         );
         if context.background_completion {
-            let event_id = prepared
-                .initial_messages
-                .first()
-                .and_then(|message| message.runtime_event_id.clone())
-                .unwrap_or_else(|| format!("background:{}", prepared.run_id));
+            let event_id = context
+                .turn_user
+                .as_ref()
+                .expect("background completion has a simulated user message")
+                .message_id
+                .clone();
+            // A repeated notification after the parent ended must not start a
+            // second model turn. Core deduplication alone only skips appending
+            // the message; it still runs the model for a new Run.
+            match dependencies
+                .store
+                .load_current_messages(&prepared.conversation_id)
+                .await
+            {
+                Ok(messages)
+                    if messages.iter().any(|message| {
+                        message.runtime_event_id.as_deref() == Some(event_id.as_str())
+                    }) =>
+                {
+                    finish_background_delivery(&handle, &generation).await;
+                    return;
+                }
+                Err(error) => {
+                    let _ = handle
+                        .command(TransportCommand::RunFinished {
+                            generation: generation.id,
+                            finish: RunFinish::Transport(TransportFinish::Failed(error)),
+                        })
+                        .await;
+                    return;
+                }
+                Ok(_) => {}
+            }
             match registry
                 .deliver(
                     &prepared.conversation_id,
@@ -723,14 +835,7 @@ fn spawn_run_request(
                 .await
             {
                 CommandResult::Applied | CommandResult::Duplicate => {
-                    if !generation.superseded.is_cancelled() {
-                        let _ = handle
-                            .command(TransportCommand::RunFinished {
-                                generation: generation.id,
-                                finish: RunFinish::Transport(TransportFinish::Success),
-                            })
-                            .await;
-                    }
+                    finish_background_delivery(&handle, &generation).await;
                     return;
                 }
                 CommandResult::RunClosing => {
@@ -752,14 +857,7 @@ fn spawn_run_request(
                     prepared.initial_messages.clear();
                 }
                 CommandResult::StaleTarget => {
-                    if !generation.superseded.is_cancelled() {
-                        let _ = handle
-                            .command(TransportCommand::RunFinished {
-                                generation: generation.id,
-                                finish: RunFinish::Transport(TransportFinish::Success),
-                            })
-                            .await;
-                    }
+                    finish_background_delivery(&handle, &generation).await;
                     return;
                 }
             }
@@ -851,6 +949,24 @@ fn spawn_run_request(
                 .await;
         }
     });
+}
+
+// Forwarded or already-applied notifications finish their own transport turn,
+// not the active parent run. Cursor requires turnEnded before a successful EOF.
+async fn finish_background_delivery(handle: &TransportHandle, generation: &RunGeneration) {
+    if generation.superseded.is_cancelled() {
+        return;
+    }
+    let finish = match handle.emit(&crate::cursor::protocol::events::turn_ended(None)) {
+        Ok(()) => TransportFinish::Success,
+        Err(error) => TransportFinish::Failed(error),
+    };
+    let _ = handle
+        .command(TransportCommand::RunFinished {
+            generation: generation.id,
+            finish: RunFinish::Transport(finish),
+        })
+        .await;
 }
 
 fn runtime_action_name(action: &pb::conversation_action::Action) -> &'static str {

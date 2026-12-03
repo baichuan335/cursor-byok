@@ -5,7 +5,9 @@ use std::{collections::HashMap, sync::Arc};
 use tokio::sync::{mpsc, Mutex, Notify};
 
 use crate::{
-    cursor::{prompting::PromptCompiler, transport::TransportHandle},
+    cursor::{
+        checkpoint::SubagentRunStates, prompting::PromptCompiler, transport::TransportHandle,
+    },
     model::{ConversationId, RunId},
     provider::Provider,
     run::{CommandResult, RunHandle},
@@ -33,6 +35,7 @@ pub(crate) struct ConversationDependencies {
 struct RegistryInner {
     current: Mutex<HashMap<ConversationId, ActiveRun>>,
     pending: Mutex<HashMap<ConversationId, PendingMessages>>,
+    subagent_runs: Mutex<HashMap<ConversationId, SubagentRunStates>>,
     changed: Notify,
     pub dependencies: ConversationDependencies,
 }
@@ -55,6 +58,7 @@ impl ConversationRegistry {
             inner: Arc::new(RegistryInner {
                 current: Mutex::new(HashMap::new()),
                 pending: Mutex::new(HashMap::new()),
+                subagent_runs: Mutex::new(HashMap::new()),
                 changed: Notify::new(),
                 dependencies: ConversationDependencies {
                     store,
@@ -65,6 +69,19 @@ impl ConversationRegistry {
                 },
             }),
         }
+    }
+
+    pub(crate) async fn subagent_runs(
+        &self,
+        conversation_id: &ConversationId,
+    ) -> SubagentRunStates {
+        self.inner
+            .subagent_runs
+            .lock()
+            .await
+            .entry(conversation_id.clone())
+            .or_default()
+            .clone()
     }
 
     pub(crate) fn dependencies(&self) -> &ConversationDependencies {

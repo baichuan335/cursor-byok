@@ -141,13 +141,21 @@ Follow your providers' privacy policies and billing rules. Detailed records may 
 
 Check CA trust, takeover status, model test results, and the model selected in Cursor first. Then check the provider URL, protocol, model ID, and network proxy. Include sanitized logs from the same time when reporting a problem.
 
+**Model test reports `attempted to call begin_with at non-zero transaction depth`?**
+
+This means a local database connection still has an earlier transaction open; it is not an error returned by the model service. Cancellation or timeout can occur after a transaction starts but before its rollback guard is created. Before returning a connection to the pool, the gateway waits for normal rollbacks and closes connections that still have an unfinished transaction, preventing later calls from reusing them. Committed data is preserved; do not clear the database or delete conversations. If the error persists, include the app version and sanitized logs from the same time.
+
 **An existing conversation reports runtime incompatibility?**
 
 Continue or resume in the original conversation when Cursor prompts you. If it still fails, save your work, fully quit and restart Cursor, reopen the conversation, and select the configured model again. You do not need to delete conversations or clear the database first. A diagnostic notice does not confirm successful recovery; automatic rerouting depends on client state. Compatibility is not guaranteed for every Cursor version or conversation.
 
 **How do subagents select models, resume tasks, or fork?**
 
-Subagents use the per-type model settings supplied by Cursor, defaulting to the parent model when no model is specified. Disabling one type does not disable other types. Resuming an existing subagent preserves its model. A successful background launch does not mean the task has finished: `resume` sends new work, not a progress query. The parent can continue independent work or end its response to wait for a completion notification.
+Subagent delegation follows the original prompts and tool rules of the current Cursor mode. The local gateway carries calls, results, and execution state without adding its own delegation policy for those modes.
+
+Subagents use the per-type model settings supplied by Cursor, defaulting to the parent model when no model is specified. Disabled types are removed from the choices shown to the model while other types remain available; Task is hidden when all offered types are disabled. Resuming an existing subagent preserves its model. A successful background launch does not mean the task has finished: `resume` sends new work, not a progress query. The parent can continue independent work or end its response to wait for a completion notification, then use the result to continue the original task.
+
+When a background task finishes, the gateway synchronizes its success, error, or cancellation state and closes the corresponding execution stream. Cursor updates the **Background subagents** active list through its task lifecycle, while completed conversations and results remain in history. If a result has arrived but its task stays in the active list, check whether the execution stream actually ended and whether subsequent completion notifications were rejected over HTTP or stalled. Cursor can send its two parent-correlation headers independently; the gateway does not require them as a pair. Do not delete conversations or clear history.
 
 `Already running` means that particular resume request was rejected because the subagent was busy, not that the original task failed or that it is still running now. This historical notice can remain after the subagent finishes. Do not repeatedly resume or interrupt merely to retrieve results; interrupt only when you explicitly intend to stop the current work.
 

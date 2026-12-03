@@ -25,5 +25,7 @@ pub enum TransportCommand {
         generation: u64,
         finish: RunFinish,
     },
+    /// Retries a runtime completion after the accepting Run began closing.
+    BackgroundTaskCompletion(pb::BackgroundTaskCompletionAction),
     Disconnect,
 }

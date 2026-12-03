@@ -20,11 +20,13 @@ use super::{context, images};
 pub(crate) enum RuntimeAction {
     Inject(pb::InjectContextAction),
     UserMessage(pb::UserMessageAction),
+    BackgroundTaskCompletion(pb::BackgroundTaskCompletionAction),
 }
 
 pub(crate) async fn compile_user_message_action(
     action: &pb::UserMessageAction,
     current_mode: i32,
+    allow_subagents: bool,
     compiler: &PromptCompiler,
     blobs: &BlobSynchronizer,
 ) -> Result<CanonicalMessage> {
@@ -58,7 +60,11 @@ pub(crate) async fn compile_user_message_action(
     let empty_context = pb::RequestContext::default();
     compile(
         format!("user-message:{}", user.message_id),
-        super::run::mode_from_proto(mode)?,
+        if allow_subagents {
+            super::run::mode_from_proto(mode)?
+        } else {
+            Mode::Subagent
+        },
         user,
         action.request_context.as_ref().unwrap_or(&empty_context),
         &action_context.join("\\n\\n"),
@@ -71,6 +77,7 @@ pub(crate) async fn compile_user_message_action(
 pub(crate) async fn compile_injection(
     injection: &pb::InjectContextAction,
     mode: i32,
+    allow_subagents: bool,
     compiler: &PromptCompiler,
     blobs: &BlobSynchronizer,
 ) -> Result<CanonicalMessage> {
@@ -93,7 +100,7 @@ pub(crate) async fn compile_injection(
             let empty_context = pb::RequestContext::default();
             compile(
                 event_id,
-                super::run::mode_from_proto(mode)?,
+                if allow_subagents { super::run::mode_from_proto(mode)? } else { Mode::Subagent },
                 user,
                 context.request_context.as_ref().unwrap_or(&empty_context),
                 "",

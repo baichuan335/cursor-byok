@@ -69,15 +69,21 @@ impl ExecContext {
         if !call.name.eq_ignore_ascii_case("Task") {
             return false;
         }
-        matches!(
-            self.subagent_models.get(task_type(call)),
-            Some(SubagentModel::Disabled)
-        )
+        !self.allow_subagents
+            || matches!(
+                self.subagent_models.get(task_type(call)),
+                Some(SubagentModel::Disabled)
+            )
     }
 
     pub fn prepare_call(&self, call: &ToolCall) -> Result<ToolCall> {
         if !call.name.eq_ignore_ascii_case("Task") {
             return Ok(call.clone());
+        }
+        if !self.allow_subagents {
+            return Err(Error::Protocol(
+                "Task is unavailable inside subagents. Complete the assigned task directly.".into(),
+            ));
         }
         let arguments = call
             .arguments

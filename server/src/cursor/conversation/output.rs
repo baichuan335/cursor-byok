@@ -112,6 +112,20 @@ impl ConversationOutput {
 
     pub async fn run(mut self) -> Result<RunFinish> {
         let result = self.run_inner().await;
+        // A sender can observe Running just before the core starts finalizing.
+        // Close admission before draining so an accepted completion cannot be
+        // discarded with this output loop; later sends fall back to the actor.
+        self.runtime_actions.close();
+        if !self.superseded.is_cancelled() {
+            while let Ok(action) = self.runtime_actions.try_recv() {
+                if let RuntimeAction::BackgroundTaskCompletion(action) = action {
+                    let _ = self
+                        .handle
+                        .command(super::TransportCommand::BackgroundTaskCompletion(action))
+                        .await;
+                }
+            }
+        }
         if let Err(error) = &result {
             if !self.superseded.is_cancelled() {
                 self.abort_execs().await;
@@ -231,6 +245,47 @@ impl ConversationOutput {
                             &mut interrupted_tool_calls,
                         )
                         .await?;
+                    }
+                    RuntimeAction::BackgroundTaskCompletion(action) => {
+                        let message = crate::cursor::compile::compile_background_completion(
+                            &action,
+                            self.context.mode,
+                            &self.blob_sync,
+                        )
+                        .await?;
+                        let event_id = message.runtime_event_id.clone().ok_or_else(|| {
+                            Error::Protocol("background completion has no event identity".into())
+                        })?;
+                        self.checkpoint.subagent_runs.complete(&action);
+                        let registry = self.registry.clone();
+                        let handle = self.handle.clone();
+                        let conversation_id =
+                            ConversationId::new(&self.context.exec.conversation_id);
+                        // Delivery waits for the checkpoint barrier. Keep the
+                        // output loop available to publish that checkpoint.
+                        tokio::spawn(async move {
+                            let delivery = registry
+                                .deliver(
+                                    &conversation_id,
+                                    CompiledMessages {
+                                        event_id,
+                                        target_run_id: None,
+                                        messages: vec![message],
+                                        delivery: MessageDelivery::InsertMessages,
+                                    },
+                                )
+                                .await;
+                            if matches!(
+                                delivery,
+                                CommandResult::RunClosing | CommandResult::RunEnded
+                            ) {
+                                let _ = handle
+                                    .command(super::TransportCommand::BackgroundTaskCompletion(
+                                        action,
+                                    ))
+                                    .await;
+                            }
+                        });
                     }
                     RuntimeAction::UserMessage(action) => {
                         self.forward_user_message(
@@ -846,6 +901,7 @@ impl ConversationOutput {
         let message = compile_user_message_action(
             &action,
             self.context.mode,
+            self.context.exec.allow_subagents,
             &self.compiler,
             &self.blob_sync,
         )
@@ -900,8 +956,14 @@ impl ConversationOutput {
             }
             _ => None,
         };
-        let message =
-            compile_injection(&action, self.context.mode, &self.compiler, &self.blob_sync).await?;
+        let message = compile_injection(
+            &action,
+            self.context.mode,
+            self.context.exec.allow_subagents,
+            &self.compiler,
+            &self.blob_sync,
+        )
+        .await?;
         self.queue_injection(
             action.injection_id,
             user_message,
